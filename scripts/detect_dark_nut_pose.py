@@ -44,15 +44,14 @@ class Detection:
     candidate_mask: np.ndarray
     contour: np.ndarray
     center_uv: tuple[float, float]
-    mask_center_uv: tuple[float, float]
-    angle_image_deg: float
     area_px: float
     bbox_xywh: tuple[int, int, int, int]
-    hole_count: int
     depth_valid_ratio: float
     depth_median_m: float
     position_camera_m: np.ndarray
     point_cloud_camera_m: np.ndarray
+    point_cloud_uv_px: np.ndarray
+    top_band_mask: np.ndarray
 
 
 class DetectionError(RuntimeError):
@@ -73,15 +72,13 @@ class RgbdCapture(Node):
         self.create_subscription(Image, args.color_topic, self._on_color, 10)
         self.create_subscription(Image, args.depth_topic, self._on_depth, 10)
         self.create_subscription(CameraInfo, args.camera_info_topic, self._on_camera_info, 10)
-        if not args.camera_only:
-            self.create_subscription(PoseStamped, args.ee_pose_topic, self._on_ee_pose, 10)
+        self.create_subscription(PoseStamped, args.ee_pose_topic, self._on_ee_pose, 10)
 
         self.get_logger().info("Observation-only nut detector started; no motion commands are sent.")
         self.get_logger().info(f"color:       {args.color_topic}")
         self.get_logger().info(f"depth:       {args.depth_topic}")
         self.get_logger().info(f"camera_info: {args.camera_info_topic}")
-        if not args.camera_only:
-            self.get_logger().info(f"ee_pose:     {args.ee_pose_topic}")
+        self.get_logger().info(f"ee_pose:     {args.ee_pose_topic}")
 
     def _on_camera_info(self, msg: CameraInfo) -> None:
         self.camera_info = msg
@@ -104,7 +101,7 @@ class RgbdCapture(Node):
             rclpy.spin_once(self, timeout_sec=0.1)
             if self.camera_info is None or not self.colors or not self.depths:
                 continue
-            if not self.args.camera_only and not self.poses:
+            if not self.poses:
                 continue
 
             color = self.colors[-1]
@@ -116,11 +113,8 @@ class RgbdCapture(Node):
             if rgb_depth_delta > self.args.max_sync_delta:
                 continue
 
-            pose = None
-            pose_delta = None
-            if not self.args.camera_only:
-                pose = min(self.poses, key=lambda msg: abs(stamp_ns(msg) - color_stamp))
-                pose_delta = abs(stamp_ns(pose) - color_stamp) / 1e9
+            pose = min(self.poses, key=lambda msg: abs(stamp_ns(msg) - color_stamp))
+            pose_delta = abs(stamp_ns(pose) - color_stamp) / 1e9
 
             snapshots.append(
                 Snapshot(
@@ -142,7 +136,7 @@ class RgbdCapture(Node):
             missing.append("color")
         if not self.depths:
             missing.append("depth")
-        if not self.args.camera_only and not self.poses:
+        if not self.poses:
             missing.append("ee_pose")
         detail = f" Missing: {', '.join(missing)}." if missing else " Check timestamp synchronization."
         raise RuntimeError(
@@ -228,8 +222,6 @@ def segment_dark_object(
     morphology_size: int,
     min_depth_m: float,
     max_depth_m: float,
-    nut_placement: str,
-    upright_image_top_fraction: float,
 ) -> Detection:
     if bgr.shape[:2] != depth_m.shape:
         raise DetectionError(
@@ -261,7 +253,7 @@ def segment_dark_object(
     max_area = max_area_fraction * float(w * h)
     border_margin = max(2, kernel_size)
     valid_depth = np.isfinite(depth_m) & (depth_m >= min_depth_m) & (depth_m <= max_depth_m)
-    choices: list[tuple[float, int, np.ndarray, int, float]] = []
+    choices: list[tuple[float, int, np.ndarray, float]] = []
 
     for index, contour in enumerate(contours):
         if hierarchy[index][3] != -1:
@@ -280,57 +272,44 @@ def segment_dark_object(
         depth_ratio = float(np.count_nonzero(valid_depth & object_pixels) / max(1, np.count_nonzero(object_pixels)))
         if depth_ratio <= 0.01:
             continue
-        holes = direct_child_count(hierarchy, index)
         mean_gray = float(np.mean(gray[object_pixels]))
         darkness = max(0.0, (max_gray - mean_gray) / max(1.0, max_gray))
-        score = area * (1.0 + 0.35 * min(holes, 1) + 0.15 * darkness) * min(1.0, depth_ratio / 0.5)
-        choices.append((score, index, object_mask, holes, depth_ratio))
+        score = area * (1.0 + 0.15 * darkness) * min(1.0, depth_ratio / 0.5)
+        choices.append((score, index, object_mask, depth_ratio))
 
     if not choices:
         raise DetectionError(
             "Dark regions were found, but none passed area, border, ROI, and valid-depth filters.", candidate
         )
 
-    _, index, mask, holes, depth_ratio = max(choices, key=lambda item: item[0])
+    _, index, mask, depth_ratio = max(choices, key=lambda item: item[0])
     contour = contours[index]
     area = float(cv2.contourArea(contour))
     moments = cv2.moments(mask, binaryImage=True)
     if moments["m00"] <= 0:
         raise DetectionError("Selected mask has zero area.", candidate)
-    mask_center_uv = (moments["m10"] / moments["m00"], moments["m01"] / moments["m00"])
-    rect = cv2.minAreaRect(contour)
-    angle = normalize_rect_angle(rect)
 
     erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     inner_mask = cv2.erode(mask, erode_kernel)
     usable = (inner_mask > 0) & valid_depth
     if np.count_nonzero(usable) < 4:
         usable = (mask > 0) & valid_depth
-    point_cloud_camera = masked_points_camera(usable, depth_m, k, dist)
-
-    target_usable = usable
-    if nut_placement == "upright":
-        target_usable = top_band_mask(usable, upright_image_top_fraction)
-        if np.count_nonzero(target_usable) < 4:
-            target_usable = usable
-
-    position_camera = masked_point_median(target_usable, depth_m, k, dist)
-    center_uv = mask_centroid_uv(target_usable) if nut_placement == "upright" else mask_center_uv
+    point_cloud_camera, point_cloud_uv_px = masked_points_camera_with_uv(usable, depth_m, k, dist)
+    initial_center_uv = (moments["m10"] / moments["m00"], moments["m01"] / moments["m00"])
 
     return Detection(
         mask=mask,
         candidate_mask=candidate,
         contour=contour,
-        center_uv=center_uv,
-        mask_center_uv=mask_center_uv,
-        angle_image_deg=angle,
+        center_uv=initial_center_uv,
         area_px=area,
         bbox_xywh=tuple(int(v) for v in cv2.boundingRect(contour)),
-        hole_count=holes,
         depth_valid_ratio=depth_ratio,
-        depth_median_m=float(np.median(depth_m[target_usable])),
-        position_camera_m=position_camera,
+        depth_median_m=float(np.median(point_cloud_camera[:, 2])),
+        position_camera_m=np.median(point_cloud_camera, axis=0),
         point_cloud_camera_m=point_cloud_camera,
+        point_cloud_uv_px=point_cloud_uv_px,
+        top_band_mask=np.zeros_like(mask),
     )
 
 
@@ -346,56 +325,17 @@ def contour_mask_with_holes(
     return mask
 
 
-def direct_child_count(hierarchy: np.ndarray, root: int) -> int:
-    count = 0
-    child = int(hierarchy[root][2])
-    while child != -1:
-        count += 1
-        child = int(hierarchy[child][0])
-    return count
-
-
-def normalize_rect_angle(rect: tuple[tuple[float, float], tuple[float, float], float]) -> float:
-    (_, _), (width, height), angle = rect
-    if width < height:
-        angle += 90.0
-    return ((float(angle) + 90.0) % 180.0) - 90.0
-
-
-def top_band_mask(usable: np.ndarray, fraction: float) -> np.ndarray:
-    vv, _ = np.nonzero(usable)
-    if len(vv) == 0:
-        return np.zeros_like(usable, dtype=bool)
-    v_min = int(np.min(vv))
-    v_max = int(np.max(vv))
-    height = max(1, v_max - v_min + 1)
-    band_height = max(2, int(round(height * fraction)))
-    return usable & (np.indices(usable.shape)[0] <= v_min + band_height - 1)
-
-
-def mask_centroid_uv(mask: np.ndarray) -> tuple[float, float]:
-    moments = cv2.moments(mask.astype(np.uint8), binaryImage=True)
-    if moments["m00"] <= 0:
-        raise DetectionError("Selected target mask has zero area.")
-    return (moments["m10"] / moments["m00"], moments["m01"] / moments["m00"])
-
-
-def masked_points_camera(
+def masked_points_camera_with_uv(
     usable: np.ndarray, depth_m: np.ndarray, k: np.ndarray, dist: np.ndarray
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     vv, uu = np.nonzero(usable)
     if len(uu) < 4:
         raise DetectionError("Not enough valid depth pixels inside the selected mask.")
-    uv = np.column_stack((uu, vv)).astype(np.float64).reshape(-1, 1, 2)
-    normalized = cv2.undistortPoints(uv, k, dist).reshape(-1, 2)
+    uv_px = np.column_stack((uu, vv))
+    normalized = cv2.undistortPoints(uv_px.astype(np.float64).reshape(-1, 1, 2), k, dist).reshape(-1, 2)
     z = depth_m[vv, uu].astype(np.float64)
-    return np.column_stack((normalized[:, 0] * z, normalized[:, 1] * z, z))
-
-
-def masked_point_median(
-    usable: np.ndarray, depth_m: np.ndarray, k: np.ndarray, dist: np.ndarray
-) -> np.ndarray:
-    return np.median(masked_points_camera(usable, depth_m, k, dist), axis=0)
+    points = np.column_stack((normalized[:, 0] * z, normalized[:, 1] * z, z))
+    return points, uv_px.astype(np.int32)
 
 
 def quat_xyzw_to_matrix(quat: list[float]) -> np.ndarray:
@@ -431,10 +371,6 @@ def load_ee_camera_transform(path: Path) -> tuple[np.ndarray, dict[str, Any]]:
     return transform, data
 
 
-def transform_point(transform: np.ndarray, point: np.ndarray) -> np.ndarray:
-    return (transform @ np.append(np.asarray(point, dtype=np.float64), 1.0))[:3]
-
-
 def inverse_transform_point(transform: np.ndarray, point: np.ndarray) -> np.ndarray:
     rotation = transform[:3, :3]
     translation = transform[:3, 3]
@@ -444,104 +380,94 @@ def inverse_transform_point(transform: np.ndarray, point: np.ndarray) -> np.ndar
 def upright_highest_point_from_base_cloud(
     points_camera_m: np.ndarray,
     t_base_camera: np.ndarray,
-    percentile: float,
     min_band_m: float,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rotation = t_base_camera[:3, :3]
     translation = t_base_camera[:3, 3]
     points_base = (rotation @ points_camera_m.T).T + translation
     z_values = points_base[:, 2]
-    z_limit = float(np.percentile(z_values, percentile))
     z_peak = float(np.max(z_values))
-    z_limit = min(z_limit, z_peak - min_band_m)
-    top_points = points_base[z_values >= z_limit]
+    z_limit = z_peak - min_band_m
+    selected = z_values >= z_limit
+    top_points = points_base[selected]
     if len(top_points) < 4:
         count = min(len(points_base), max(4, int(math.ceil(len(points_base) * 0.1))))
-        top_points = points_base[np.argsort(z_values)[-count:]]
-    top_base = np.array(
-        [
-            float(np.median(top_points[:, 0])),
-            float(np.median(top_points[:, 1])),
-            float(np.percentile(top_points[:, 2], 90.0)),
-        ],
-        dtype=np.float64,
-    )
-    return inverse_transform_point(t_base_camera, top_base), top_base
+        selected = np.zeros(len(points_base), dtype=bool)
+        selected[np.argsort(z_values)[-count:]] = True
+        top_points = points_base[selected]
+    top_base = np.mean(top_points, axis=0)
+    return inverse_transform_point(t_base_camera, top_base), top_base, selected
 
 
-def direction_yaw_base_deg(
-    center_uv: tuple[float, float], angle_deg: float, depth_m: float, k: np.ndarray, dist: np.ndarray,
-    rotation_base_camera: np.ndarray,
-) -> float:
-    angle = math.radians(angle_deg)
-    direction = np.array([math.cos(angle), math.sin(angle)], dtype=np.float64)
-    points = np.stack((np.asarray(center_uv) - 20 * direction, np.asarray(center_uv) + 20 * direction))
-    rays = cv2.undistortPoints(points.reshape(-1, 1, 2), k, dist).reshape(-1, 2)
-    camera_direction = np.array(
-        [(rays[1, 0] - rays[0, 0]) * depth_m, (rays[1, 1] - rays[0, 1]) * depth_m, 0.0]
-    )
-    base_direction = rotation_base_camera @ camera_direction
-    return math.degrees(math.atan2(base_direction[1], base_direction[0]))
+def point_selection_mask(
+    shape: tuple[int, int], uv_px: np.ndarray, selected: np.ndarray, dilation_size: int = 3
+) -> np.ndarray:
+    mask = np.zeros(shape, dtype=np.uint8)
+    selected_uv = uv_px[selected]
+    if len(selected_uv) == 0:
+        return mask
+    uu = np.clip(selected_uv[:, 0], 0, shape[1] - 1)
+    vv = np.clip(selected_uv[:, 1], 0, shape[0] - 1)
+    mask[vv, uu] = 255
+    if dilation_size > 1:
+        kernel_size = dilation_size | 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        mask = cv2.dilate(mask, kernel)
+    return mask
+
+
+def point_selection_centroid_uv(uv_px: np.ndarray, selected: np.ndarray) -> tuple[float, float]:
+    selected_uv = uv_px[selected]
+    if len(selected_uv) == 0:
+        raise DetectionError("Selected highest-point band has zero image pixels.")
+    return (float(np.mean(selected_uv[:, 0])), float(np.mean(selected_uv[:, 1])))
 
 
 def detection_record(
     detection: Detection,
     snapshot: Snapshot,
-    k: np.ndarray,
-    dist: np.ndarray,
-    t_ee_camera: np.ndarray | None,
-    nut_placement: str,
-    upright_top_percentile: float,
+    t_ee_camera: np.ndarray,
     upright_top_min_band_m: float,
 ) -> dict[str, Any]:
-    position_camera = detection.position_camera_m
-    depth_median = detection.depth_median_m
+    if snapshot.ee_pose_msg is None:
+        raise DetectionError("No end-effector pose for camera-to-base point cloud transform.")
+
+    t_base_ee = transform_from_pose(snapshot.ee_pose_msg)
+    t_base_camera = t_base_ee @ t_ee_camera
+    position_camera, position_base, top_selection = upright_highest_point_from_base_cloud(
+        detection.point_cloud_camera_m,
+        t_base_camera,
+        upright_top_min_band_m,
+    )
+    detection.top_band_mask = point_selection_mask(
+        detection.mask.shape,
+        detection.point_cloud_uv_px,
+        top_selection,
+    )
+    detection.center_uv = point_selection_centroid_uv(
+        detection.point_cloud_uv_px,
+        top_selection,
+    )
+    depth_median = float(position_camera[2])
     record: dict[str, Any] = {
         "camera_image_stamp_ns": stamp_ns(snapshot.color_msg),
         "rgb_depth_delta_sec": snapshot.rgb_depth_delta_sec,
         "image_pose_delta_sec": snapshot.image_pose_delta_sec,
-        "nut_placement": nut_placement,
         "mask": {
             "area_px": detection.area_px,
             "center_uv": list(detection.center_uv),
-            "mask_center_uv": list(detection.mask_center_uv),
             "bbox_xywh": list(detection.bbox_xywh),
-            "hole_count": detection.hole_count,
             "depth_valid_ratio": detection.depth_valid_ratio,
         },
         "position_camera_m": position_camera.tolist(),
         "depth_median_m": depth_median,
-        "angle_image_deg": detection.angle_image_deg,
+        "position_base_m": position_base.tolist(),
+        "top_band": {
+            "height_m": upright_top_min_band_m,
+            "point_count": int(np.count_nonzero(top_selection)),
+        },
+        "T_base_ee": t_base_ee.reshape(-1).tolist(),
     }
-    if snapshot.ee_pose_msg is not None and t_ee_camera is not None:
-        t_base_ee = transform_from_pose(snapshot.ee_pose_msg)
-        t_base_camera = t_base_ee @ t_ee_camera
-        if nut_placement == "upright":
-            position_camera, position_base = upright_highest_point_from_base_cloud(
-                detection.point_cloud_camera_m,
-                t_base_camera,
-                upright_top_percentile,
-                upright_top_min_band_m,
-            )
-            depth_median = float(position_camera[2])
-            record["position_camera_m"] = position_camera.tolist()
-            record["depth_median_m"] = depth_median
-            record["upright_top"] = {
-                "base_z_percentile": upright_top_percentile,
-                "min_band_m": upright_top_min_band_m,
-            }
-        else:
-            position_base = transform_point(t_base_camera, position_camera)
-        record["position_base_m"] = position_base.tolist()
-        record["contour_direction_yaw_base_deg"] = direction_yaw_base_deg(
-            detection.center_uv,
-            detection.angle_image_deg,
-            depth_median,
-            k,
-            dist,
-            t_base_camera[:3, :3],
-        )
-        record["T_base_ee"] = t_base_ee.reshape(-1).tolist()
     return record
 
 
@@ -570,6 +496,10 @@ def make_overlay(
     tint = np.zeros_like(result)
     tint[:, :, 1] = detection.mask
     result = cv2.addWeighted(result, 1.0, tint, 0.35, 0.0)
+    top_tint = np.zeros_like(result)
+    top_tint[:, :, 2] = detection.top_band_mask
+    top_tint[:, :, 0] = detection.top_band_mask
+    result = cv2.addWeighted(result, 1.0, top_tint, 0.65, 0.0)
     cv2.drawContours(result, [detection.contour], -1, (0, 255, 255), 2)
     center = tuple(int(round(v)) for v in detection.center_uv)
     cv2.drawMarker(result, center, (0, 0, 255), cv2.MARKER_CROSS, 22, 2)
@@ -617,7 +547,6 @@ def parse_args() -> argparse.Namespace:
         default="calibration_data/auto_handeye_20260626_210112/T_ee_camera_park.json",
     )
     parser.add_argument("--output-root", default="detection_data")
-    parser.add_argument("--camera-only", action="store_true", help="Skip arm pose and base-frame conversion.")
     parser.add_argument("--frames", type=int, default=5, help="Number of frames used for repeatability statistics.")
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--max-sync-delta", type=float, default=0.15)
@@ -629,24 +558,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--morphology-size", type=int, default=5)
     parser.add_argument("--min-depth", type=float, default=0.10)
     parser.add_argument("--max-depth", type=float, default=2.0)
-    parser.add_argument(
-        "--nut-placement",
-        choices=("upright", "flat"),
-        default="upright",
-        help="upright targets the highest point of a standing nut; flat uses the old mask centroid.",
-    )
-    parser.add_argument(
-        "--upright-image-top-fraction",
-        type=float,
-        default=0.18,
-        help="Camera-only fallback: fraction of the detected mask height used as the upright top band.",
-    )
-    parser.add_argument(
-        "--upright-top-percentile",
-        type=float,
-        default=80.0,
-        help="With arm pose available, use this high base-Z percentile of the nut point cloud.",
-    )
     parser.add_argument(
         "--upright-top-min-band-mm",
         type=float,
@@ -665,10 +576,6 @@ def validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("Area limits must be positive and max-area-fraction must not exceed 1.")
     if args.min_depth <= 0 or args.max_depth <= args.min_depth:
         raise SystemExit("Depth limits are invalid.")
-    if not 0.01 <= args.upright_image_top_fraction <= 1.0:
-        raise SystemExit("--upright-image-top-fraction must be in [0.01, 1.0].")
-    if not 0.0 <= args.upright_top_percentile <= 100.0:
-        raise SystemExit("--upright-top-percentile must be in [0, 100].")
     if args.upright_top_min_band_mm < 0:
         raise SystemExit("--upright-top-min-band-mm must be non-negative.")
 
@@ -679,10 +586,7 @@ def main() -> None:
     output_dir = Path(args.output_root) / time.strftime("dark_nut_%Y%m%d_%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=False)
 
-    t_ee_camera = None
-    calibration_data = None
-    if not args.camera_only:
-        t_ee_camera, calibration_data = load_ee_camera_transform(Path(args.calibration))
+    t_ee_camera, calibration_data = load_ee_camera_transform(Path(args.calibration))
 
     rclpy.init()
     node = RgbdCapture(args)
@@ -715,8 +619,6 @@ def main() -> None:
                 morphology_size=args.morphology_size,
                 min_depth_m=args.min_depth,
                 max_depth_m=args.max_depth,
-                nut_placement=args.nut_placement,
-                upright_image_top_fraction=args.upright_image_top_fraction,
             )
         except DetectionError as exc:
             failures.append(str(exc))
@@ -725,11 +627,7 @@ def main() -> None:
         record = detection_record(
             detection,
             snapshot,
-            k,
-            dist,
             t_ee_camera,
-            args.nut_placement,
-            args.upright_top_percentile,
             args.upright_top_min_band_mm / 1000.0,
         )
         records.append(record)
@@ -741,7 +639,7 @@ def main() -> None:
             "color": args.color_topic,
             "depth": args.depth_topic,
             "camera_info": args.camera_info_topic,
-            "ee_pose": None if args.camera_only else args.ee_pose_topic,
+            "ee_pose": args.ee_pose_topic,
         },
         "parameters": vars(args) | {"roi": list(args.roi)},
         "camera_info": {
@@ -751,8 +649,8 @@ def main() -> None:
             "d": list(camera_info.d),
             "distortion_model": camera_info.distortion_model,
         },
-        "calibration_method": None if calibration_data is None else calibration_data.get("method"),
-        "calibration_file": None if args.camera_only else args.calibration,
+        "calibration_method": calibration_data.get("method"),
+        "calibration_file": args.calibration,
         "failed_frames": failures,
     }
 
@@ -782,6 +680,7 @@ def main() -> None:
     cv2.imwrite(str(output_dir / "depth_vis.png"), depth_visualization(depth_m))
     cv2.imwrite(str(output_dir / "candidate_mask.png"), detection.candidate_mask)
     cv2.imwrite(str(output_dir / "mask.png"), detection.mask)
+    cv2.imwrite(str(output_dir / "top_band_mask.png"), detection.top_band_mask)
     cv2.imwrite(
         str(output_dir / "overlay.png"),
         make_overlay(bgr, detection, record["position_camera_m"], position_base),
@@ -800,9 +699,8 @@ def main() -> None:
         print("base xyz median   [m]:", format_vector(aggregate["position_base_median_m"]))
         print("base xyz std      [m]:", format_vector(aggregate["position_base_std_m"]))
     print(
-        f"mask area={detection.area_px:.0f}px, holes={detection.hole_count}, "
-        f"valid_depth={detection.depth_valid_ratio:.1%}, angle_image={detection.angle_image_deg:.1f}deg, "
-        f"placement={args.nut_placement}"
+        f"mask area={detection.area_px:.0f}px, valid_depth={detection.depth_valid_ratio:.1%}, "
+        f"top_band={args.upright_top_min_band_mm:.1f}mm"
     )
     print("Review rgb.png, mask.png, depth_vis.png, and overlay.png before using the coordinates.")
 
