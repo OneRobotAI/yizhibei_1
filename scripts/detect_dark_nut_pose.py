@@ -55,9 +55,15 @@ class Detection:
 
 
 class DetectionError(RuntimeError):
-    def __init__(self, message: str, candidate_mask: np.ndarray | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        candidate_mask: np.ndarray | None = None,
+        debug: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.candidate_mask = candidate_mask
+        self.debug = debug or {}
 
 
 class RgbdCapture(Node):
@@ -93,11 +99,11 @@ class RgbdCapture(Node):
         self.poses.append(msg)
 
     def capture(self) -> tuple[list[Snapshot], CameraInfo]:
-        deadline = time.monotonic() + self.args.timeout
+        deadline = None if self.args.timeout <= 0 else time.monotonic() + self.args.timeout
         snapshots: list[Snapshot] = []
         used_color_stamps: set[int] = set()
 
-        while rclpy.ok() and time.monotonic() < deadline:
+        while rclpy.ok() and (deadline is None or time.monotonic() < deadline):
             rclpy.spin_once(self, timeout_sec=0.1)
             if self.camera_info is None or not self.colors or not self.depths:
                 continue
@@ -217,7 +223,7 @@ def segment_dark_object(
     *,
     max_gray: int,
     min_area: float,
-    max_area_fraction: float,
+    max_area: float,
     roi: tuple[float, float, float, float],
     morphology_size: int,
     min_depth_m: float,
@@ -246,40 +252,73 @@ def segment_dark_object(
     candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, kernel)
 
     contours, hierarchy = cv2.findContours(candidate, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    debug: dict[str, Any] = {
+        "image_size": [int(w), int(h)],
+        "area_limits_px": [float(min_area), float(max_area)],
+        "roi_px": [int(rx0), int(ry0), int(rx1), int(ry1)],
+        "dark_pixels_after_morphology": int(np.count_nonzero(candidate)),
+        "contour_count": int(len(contours)),
+        "contours": [],
+    }
     if not contours or hierarchy is None:
-        raise DetectionError("No dark contour found.", candidate)
+        raise DetectionError("No dark contour found.", candidate, debug)
 
     hierarchy = hierarchy[0]
-    max_area = max_area_fraction * float(w * h)
     border_margin = max(2, kernel_size)
     valid_depth = np.isfinite(depth_m) & (depth_m >= min_depth_m) & (depth_m <= max_depth_m)
     choices: list[tuple[float, int, np.ndarray, float]] = []
 
     for index, contour in enumerate(contours):
+        contour_debug: dict[str, Any] = {"index": int(index)}
         if hierarchy[index][3] != -1:
+            contour_debug["reject_reason"] = "child_contour"
+            debug["contours"].append(contour_debug)
             continue
         area = float(cv2.contourArea(contour))
-        if area < min_area or area > max_area:
-            continue
         x, y, cw, ch = cv2.boundingRect(contour)
+        contour_debug["area_px"] = area
+        contour_debug["bbox_xywh"] = [int(x), int(y), int(cw), int(ch)]
+        if area <= min_area or area >= max_area:
+            contour_debug["reject_reason"] = "area_out_of_range"
+            debug["contours"].append(contour_debug)
+            continue
         if x <= rx0 + border_margin or y <= ry0 + border_margin:
+            contour_debug["reject_reason"] = "touches_roi_border"
+            debug["contours"].append(contour_debug)
             continue
         if x + cw >= rx1 - border_margin or y + ch >= ry1 - border_margin:
+            contour_debug["reject_reason"] = "touches_roi_border"
+            debug["contours"].append(contour_debug)
             continue
 
         object_mask = contour_mask_with_holes((h, w), contours, hierarchy, index)
         object_pixels = object_mask > 0
         depth_ratio = float(np.count_nonzero(valid_depth & object_pixels) / max(1, np.count_nonzero(object_pixels)))
+        contour_debug["depth_valid_ratio"] = depth_ratio
         if depth_ratio <= 0.01:
+            contour_debug["reject_reason"] = "too_few_valid_depth_pixels"
+            debug["contours"].append(contour_debug)
             continue
         mean_gray = float(np.mean(gray[object_pixels]))
         darkness = max(0.0, (max_gray - mean_gray) / max(1.0, max_gray))
         score = area * (1.0 + 0.15 * darkness) * min(1.0, depth_ratio / 0.5)
+        contour_debug["mean_gray"] = mean_gray
+        contour_debug["score"] = score
+        contour_debug["reject_reason"] = None
+        debug["contours"].append(contour_debug)
         choices.append((score, index, object_mask, depth_ratio))
 
     if not choices:
+        debug["kept_count"] = 0
+        debug["largest_contours_by_area"] = sorted(
+            debug["contours"],
+            key=lambda item: float(item.get("area_px", 0.0)),
+            reverse=True,
+        )[:10]
         raise DetectionError(
-            "Dark regions were found, but none passed area, border, ROI, and valid-depth filters.", candidate
+            "Dark regions were found, but none passed area, border, ROI, and valid-depth filters.",
+            candidate,
+            debug,
         )
 
     _, index, mask, depth_ratio = max(choices, key=lambda item: item[0])
@@ -536,6 +575,28 @@ def write_json(path: Path, value: dict[str, Any]) -> None:
         file.write("\n")
 
 
+def print_detection_debug(debug: dict[str, Any], limit: int = 8) -> None:
+    if not debug:
+        return
+    print("Detection debug:")
+    print(f"  area limits px: {debug.get('area_limits_px')}")
+    print(f"  dark pixels:    {debug.get('dark_pixels_after_morphology')}")
+    print(f"  contour count:  {debug.get('contour_count')}")
+    contours = debug.get("largest_contours_by_area") or sorted(
+        debug.get("contours", []),
+        key=lambda item: float(item.get("area_px", 0.0)),
+        reverse=True,
+    )
+    for item in contours[:limit]:
+        print(
+            "  contour "
+            f"#{item.get('index')}: area={float(item.get('area_px', 0.0)):.1f}, "
+            f"bbox={item.get('bbox_xywh')}, "
+            f"depth={item.get('depth_valid_ratio')}, "
+            f"reason={item.get('reject_reason')}"
+        )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--color-topic", default="/camera/color/image_raw")
@@ -548,12 +609,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--output-root", default="detection_data")
     parser.add_argument("--frames", type=int, default=5, help="Number of frames used for repeatability statistics.")
-    parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument("--timeout", type=float, default=0.0, help="Seconds to wait for synchronized frames; 0 waits forever.")
     parser.add_argument("--max-sync-delta", type=float, default=0.15)
     parser.add_argument("--depth-scale", type=float, default=0.001, help="Meters per unit for 16UC1 depth.")
     parser.add_argument("--max-gray", type=int, default=100, help="Pixels at or below this value are dark candidates.")
-    parser.add_argument("--min-area", type=float, default=200.0)
-    parser.add_argument("--max-area-fraction", type=float, default=0.15)
+    parser.add_argument("--min-area", type=float, default=10000.0, help="Reject contours with area <= this many pixels.")
+    parser.add_argument("--max-area", type=float, default=80000.0, help="Reject contours with area >= this many pixels.")
     parser.add_argument("--roi", type=parse_roi, default=parse_roi("0,0,1,1"), metavar="X0,Y0,X1,Y1")
     parser.add_argument("--morphology-size", type=int, default=5)
     parser.add_argument("--min-depth", type=float, default=0.10)
@@ -570,10 +631,12 @@ def parse_args() -> argparse.Namespace:
 def validate_args(args: argparse.Namespace) -> None:
     if args.frames < 1:
         raise SystemExit("--frames must be at least 1.")
+    if not math.isfinite(args.timeout):
+        raise SystemExit("--timeout must be finite. Use 0 to wait forever.")
     if not 0 <= args.max_gray <= 255:
         raise SystemExit("--max-gray must be in [0, 255].")
-    if args.min_area <= 0 or not 0 < args.max_area_fraction <= 1:
-        raise SystemExit("Area limits must be positive and max-area-fraction must not exceed 1.")
+    if args.min_area <= 0 or args.max_area <= args.min_area:
+        raise SystemExit("Area limits must satisfy 0 < --min-area < --max-area.")
     if args.min_depth <= 0 or args.max_depth <= args.min_depth:
         raise SystemExit("Depth limits are invalid.")
     if args.upright_top_min_band_mm < 0:
@@ -600,6 +663,7 @@ def main() -> None:
     records: list[dict[str, Any]] = []
     products: list[tuple[Snapshot, Detection, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]] = []
     failures: list[str] = []
+    failure_debugs: list[dict[str, Any]] = []
     last_failure: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None = None
 
     for snapshot in snapshots:
@@ -614,7 +678,7 @@ def main() -> None:
                 dist,
                 max_gray=args.max_gray,
                 min_area=args.min_area,
-                max_area_fraction=args.max_area_fraction,
+                max_area=args.max_area,
                 roi=args.roi,
                 morphology_size=args.morphology_size,
                 min_depth_m=args.min_depth,
@@ -622,6 +686,7 @@ def main() -> None:
             )
         except DetectionError as exc:
             failures.append(str(exc))
+            failure_debugs.append({"message": str(exc), "debug": exc.debug})
             last_failure = (bgr, depth_raw, exc.candidate_mask)
             continue
         record = detection_record(
@@ -652,6 +717,7 @@ def main() -> None:
         "calibration_method": calibration_data.get("method"),
         "calibration_file": args.calibration,
         "failed_frames": failures,
+        "debug_frames": failure_debugs,
     }
 
     if not records:
@@ -663,9 +729,11 @@ def main() -> None:
                 cv2.imwrite(str(output_dir / "candidate_mask.png"), candidate)
         config["status"] = "no_detection"
         write_json(output_dir / "result.json", config)
+        if failure_debugs:
+            print_detection_debug(failure_debugs[-1].get("debug", {}))
         raise SystemExit(
             f"No valid nut mask found. Diagnostics: {output_dir}. "
-            "Adjust --max-gray, --roi, --min-area, or --max-area-fraction after checking the saved images."
+            "Adjust --max-gray, --roi, --min-area, or --max-area after checking the saved images."
         )
 
     aggregate = aggregate_records(records)
