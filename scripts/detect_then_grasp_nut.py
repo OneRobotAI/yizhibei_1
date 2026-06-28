@@ -108,6 +108,12 @@ class HandPublisher(Node):
         self.force_pub = self.create_publisher(UInt8MultiArray, args.hand_force_topic, 10)
         self.joint_pub = self.create_publisher(UInt8MultiArray, args.hand_joint_topic, 10)
 
+    def publish_prepare_close(self) -> None:
+        self.publish_repeated(self.speed_pub, [self.args.hand_speed_value] * L6_JOINT_COUNT, "hand speed")
+        self.publish_repeated(self.force_pub, [self.args.hand_force_value] * L6_JOINT_COUNT, "hand force")
+        self.publish_repeated(self.joint_pub, hand_grasp_pose(self.args), "hand close before detection")
+        self.wait_after_action("hand close before detection")
+
     def publish_prepare_open(self) -> None:
         self.publish_repeated(self.speed_pub, [self.args.hand_speed_value] * L6_JOINT_COUNT, "hand speed")
         self.publish_repeated(self.force_pub, [self.args.hand_force_value] * L6_JOINT_COUNT, "hand force")
@@ -162,6 +168,26 @@ def prepare_hand(args: argparse.Namespace) -> None:
     try:
         time.sleep(args.hand_start_delay)
         node.publish_prepare_open()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+def close_hand_before_detection(args: argparse.Namespace) -> None:
+    if ROS_IMPORT_ERROR is not None:
+        raise SystemExit(
+            "Missing ROS2 Python modules for hand close before detection. Run:\n"
+            "  source /opt/ros/jazzy/setup.bash\n"
+            "  source /home/zach/yizhibei/lbot_ws/install/setup.bash\n"
+            f"Import error: {ROS_IMPORT_ERROR}"
+        )
+
+    print("\nClosing hand before detection...")
+    rclpy.init()
+    node = HandPublisher(args)
+    try:
+        time.sleep(args.hand_start_delay)
+        node.publish_prepare_close()
     finally:
         node.destroy_node()
         rclpy.shutdown()
@@ -428,7 +454,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-move-distance", type=float, default=0.50)
     parser.add_argument("--min-final-z", type=float, default=-0.344)
 
-    parser.add_argument("--close-hand", dest="close_hand", action="store_true", help="Enable hand open-before-motion and close-after-final-target.")
+    parser.add_argument(
+        "--close-hand",
+        dest="close_hand",
+        action="store_true",
+        help="Enable hand close-before-detection, open-before-motion, and close-after-final-target.",
+    )
     parser.add_argument("--no-close-hand", dest="close_hand", action="store_false", help="Do not send L6 hand commands.")
     parser.set_defaults(close_hand=True)
     parser.add_argument("--hand-speed-topic", default="/robot1/right_hand/set_l6_speed")
@@ -569,6 +600,8 @@ def main() -> None:
         result_path = latest_usable_result(args.output_root)
         print(f"Using existing detection: {result_path}")
     else:
+        if args.close_hand:
+            close_hand_before_detection(args)
         before = result_paths(args.output_root)
         returncode, output = stream_command(detection_command(args))
         if returncode != 0:
